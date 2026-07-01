@@ -24,7 +24,7 @@ from PyQt5.QtWidgets import (
 from ..localization import translate as _
 from ..settings import Setting, settings
 from .switch import SwitchWidget
-from .theme import add_header, icon
+from .theme import add_header, icon, SignalBlocker
 
 
 class ExpanderButton(QToolButton):
@@ -241,35 +241,72 @@ class SliderSetting(SettingWidget):
         minimum: float = 0,
         maximum: float = 100,
         format="{}",
+        multiplier: int | None = None,
+        steps: float | None = None,
+        slider_min_width: int = 200,
+        slider_max_width: int = 300,
     ):
         super().__init__(setting, parent)
         self._format_string = format
         self._is_float = isinstance(setting.default, float)
+        self._steps = steps
+        
+        # Hoher Multiplikator für maximale Pixel-Präzision bei Floats
+        self._multiplier = multiplier if multiplier is not None else (1000 if self._is_float else 1)
 
         slider_widget = QWidget(self)
         slider_layout = QHBoxLayout()
         slider_widget.setLayout(slider_layout)
         self._slider = QSlider(Qt.Orientation.Horizontal, self)
-        self._slider.setMinimumWidth(200)
-        self._slider.setMaximumWidth(300)
+        self._slider.setMinimumWidth(slider_min_width)
+        self._slider.setMaximumWidth(slider_max_width)
         self._slider.setMinimum(round(minimum * self.multiplier))
         self._slider.setMaximum(round(maximum * self.multiplier))
-        self._slider.setSingleStep(1)
+        
+        # Berechne die interne Schrittweite (z.B. 0.05 * 1000 = 50)
+        self._step_val = max(1, round((self._steps or 1) * self.multiplier))
+        self._slider.setSingleStep(self._step_val)
+        self._drag_active = False
         self._slider.valueChanged.connect(self._change_value)
-        self._label = QLabel(str(self._slider.value()), self)
+        self._slider.sliderPressed.connect(self._begin_drag)
+        self._slider.sliderReleased.connect(self._commit_value)
+
+        if self._steps:
+            self._slider.setTickPosition(QSlider.TicksBelow)
+            # Ticks nur alle 1.0 Einheiten setzen, um visuelles Chaos zu vermeiden
+            self._slider.setTickInterval(round(1.0 * self.multiplier))
+
+        self._label = QLabel(self._format_string.format(self.value), self)
         fm = QFontMetrics(self._label.font())
-        self._label.setMinimumWidth(fm.width("555 px"))
+        self._label.setMinimumWidth(fm.horizontalAdvance("555.55 px"))
+        
         slider_layout.addWidget(self._slider)
         slider_layout.addWidget(self._label)
         self.set_widget(slider_widget)
 
+    def _begin_drag(self):
+        self._drag_active = True
+
     def _change_value(self, value: int):
+        if self._steps:
+            snapped_value = round(value / self._step_val) * self._step_val
+            if value != snapped_value:
+                self._slider.blockSignals(True)
+                self._slider.setValue(snapped_value)
+                self._slider.blockSignals(False)
+                value = snapped_value
+
         self._label.setText(self._format_string.format(self.value))
+        if not self._drag_active:
+            self._commit_value()
+
+    def _commit_value(self):
+        self._drag_active = False
         self.value_changed.emit()
 
     @property
     def multiplier(self):
-        return 1 if not self._is_float else 10
+        return self._multiplier
 
     @property
     def value(self):
@@ -280,7 +317,6 @@ class SliderSetting(SettingWidget):
     def value(self, v: float):
         x = int(v) if not self._is_float else round(v * self.multiplier)
         self._slider.setValue(x)
-
 
 ComboItemList = list[str] | list[tuple[str, Any]] | list[tuple[str, Any, QIcon]] | type[Enum]
 
@@ -354,6 +390,8 @@ class TextSetting(SettingWidget):
         self._edit.setMinimumWidth(230)
         self._edit.setMaximumWidth(300)
         self._edit.textChanged.connect(self._notify_value_changed)
+        # Trim whitespace when the user finishes editing (focus lost or Enter pressed)
+        self._edit.editingFinished.connect(self._on_editing_finished)
         self.set_widget(self._edit)
 
     @property
@@ -363,6 +401,16 @@ class TextSetting(SettingWidget):
     @value.setter
     def value(self, v):
         self._edit.setText(v)
+
+    def _on_editing_finished(self):
+        # Ensure leading/trailing whitespace is removed to avoid duplicate filenames
+        text = self._edit.text()
+        trimmed = text.strip()
+        if trimmed != text:
+            # Update the widget text without emitting change signals to avoid
+            # triggering save/reload side-effects during trivial trimming.
+            with SignalBlocker(self._edit):
+                self._edit.setText(trimmed)
 
 
 class LineEditSetting(QWidget):

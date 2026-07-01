@@ -97,24 +97,17 @@ class StyleSettings:
         _("Select an alternative style to use for for instruction-based editing"),
     )
 
-    sampler = Setting(_("Sampler"), "Default - DPM++ 2M", _("The sampling strategy and scheduler"))
+    quality_sampler = Setting(_("Sampler"), "dpmpp_2m", _("The sampling strategy"))
+    quality_scheduler = Setting(_("Scheduler"), "karras", _("The noise scheduler"))
+    quality_steps = Setting(_("Steps"), 20, _("Higher values can produce more refined results but take longer"))
+    quality_cfg = Setting(_("Guidance Strength (CFG Scale)"), 7.0, _("Value which indicates how closely image generation follows the text prompt"))
+    quality_loras = Setting(_("Quality LoRAs"), [], _("Extensions that are only used in Quality mode"))
 
-    sampler_steps = Setting(
-        _("Sampler Steps"),
-        20,
-        _("Higher values can produce more refined results but take longer"),
-    )
-
-    cfg_scale = Setting(
-        _("Guidance Strength (CFG Scale)"),
-        7.0,
-        _("Value which indicates how closely image generation follows the text prompt"),
-    )
-
-    live_sampler = Setting(_("Sampler"), "Realtime - Hyper", sampler.desc)
-    live_sampler_steps = Setting(_("Sampler Steps"), 6, sampler_steps.desc)
-    live_cfg_scale = Setting(_("Guidance Strength (CFG Scale)"), 1.8, cfg_scale.desc)
-
+    performance_sampler = Setting(_("Sampler"), "euler", quality_sampler.desc)
+    performance_scheduler = Setting(_("Scheduler"), "sgm_uniform", quality_scheduler.desc)
+    performance_steps = Setting(_("Steps"), 6, quality_steps.desc)
+    performance_cfg = Setting(_("Guidance Strength (CFG Scale)"), 1.8, quality_cfg.desc)
+    performance_loras = Setting(_("Performance LoRAs"), [], _("Extensions that are only used in Performance mode"))
 
 class Style(QObject):
     filepath: Path
@@ -132,12 +125,16 @@ class Style(QObject):
     self_attention_guidance: bool = StyleSettings.self_attention_guidance.default
     preferred_resolution: int = StyleSettings.preferred_resolution.default
     linked_edit_style: str = StyleSettings.linked_edit_style.default
-    sampler: str = StyleSettings.sampler.default
-    sampler_steps: int = StyleSettings.sampler_steps.default
-    cfg_scale: float = StyleSettings.cfg_scale.default
-    live_sampler: str = StyleSettings.live_sampler.default
-    live_sampler_steps: int = StyleSettings.live_sampler_steps.default
-    live_cfg_scale: float = StyleSettings.live_cfg_scale.default
+    quality_sampler: str = StyleSettings.quality_sampler.default
+    quality_scheduler: str = StyleSettings.quality_scheduler.default
+    quality_steps: int = StyleSettings.quality_steps.default
+    quality_cfg: float = StyleSettings.quality_cfg.default
+    quality_loras: list[dict[str, str | float | bool]]
+    performance_sampler: str = StyleSettings.performance_sampler.default
+    performance_scheduler: str = StyleSettings.performance_scheduler.default
+    performance_steps: int = StyleSettings.performance_steps.default
+    performance_cfg: float = StyleSettings.performance_cfg.default
+    performance_loras: list[dict[str, str | float | bool]]
 
     changed = pyqtSignal(str, object)
 
@@ -145,9 +142,11 @@ class Style(QObject):
         super().__init__()
         super().__setattr__("filepath", filepath)
         super().__setattr__("loras", [])
+        super().__setattr__("quality_loras", [])
+        super().__setattr__("performance_loras", [])
 
     def __setattr__(self, name: str, value: Any):
-        current = getattr(self, name)
+        current = getattr(self, name, None)
         super().__setattr__(name, value)
         if current != value and name in StyleSettings.__dict__:
             self.changed.emit(name, value)
@@ -176,12 +175,29 @@ class Style(QObject):
                         value = setting.default
                     setattr(style, name, value)
 
-            style.sampler = _map_sampler_preset(
-                filepath, style.sampler, style.sampler_steps, style.cfg_scale
-            )
-            style.live_sampler = _map_sampler_preset(
-                filepath, style.live_sampler, style.live_sampler_steps, style.live_cfg_scale
-            )
+            # Backward compatibility for old styles
+            if "quality_sampler" not in cfg and "sampler" in cfg:
+                preset_name = _map_sampler_preset(filepath, cfg.get("sampler", ""), cfg.get("sampler_steps", 20), cfg.get("cfg_scale", 7.0))
+                preset = SamplerPresets.instance().get(preset_name)
+                if preset:
+                    style.quality_sampler = cfg.get("sampler_override", "") or preset.sampler
+                    style.quality_scheduler = cfg.get("scheduler_override", "") or preset.scheduler
+                    style.quality_steps = cfg.get("sampler_steps", preset.steps)
+                    style.quality_cfg = cfg.get("cfg_scale", preset.cfg)
+                    if preset.lora and not cfg.get("disable_acceleration_lora", False):
+                        style.quality_loras = [{"name": preset.lora, "strength": 1.0, "enabled": True}]
+
+            if "performance_sampler" not in cfg and "live_sampler" in cfg:
+                preset_name = _map_sampler_preset(filepath, cfg.get("live_sampler", ""), cfg.get("live_sampler_steps", 6), cfg.get("live_cfg_scale", 1.8))
+                preset = SamplerPresets.instance().get(preset_name)
+                if preset:
+                    style.performance_sampler = preset.sampler
+                    style.performance_scheduler = preset.scheduler
+                    style.performance_steps = cfg.get("live_sampler_steps", preset.steps)
+                    style.performance_cfg = cfg.get("live_cfg_scale", preset.cfg)
+                    if preset.lora and not cfg.get("disable_acceleration_lora", False):
+                        style.performance_loras = [{"name": preset.lora, "strength": 1.0, "enabled": True}]
+
             if "sd_checkpoint" in cfg:
                 style.checkpoints = [cfg["sd_checkpoint"]]
         except json.JSONDecodeError as e:
@@ -228,14 +244,65 @@ class Style(QObject):
             self_attention_guidance=self.self_attention_guidance,
         )
 
-    def get_steps(self, is_live: bool) -> tuple[int, int]:
-        sampler_name = self.live_sampler if is_live else self.sampler
-        preset = SamplerPresets.instance()[sampler_name]
-        max_steps = self.live_sampler_steps if is_live else self.sampler_steps
-        max_steps = max_steps or preset.steps
-        min_steps = min(preset.minimum_steps, max_steps)
-        return min_steps, max_steps
+    @property
+    def sampler(self) -> str:
+        return self.quality_sampler
 
+    @sampler.setter
+    def sampler(self, value: str) -> None:
+        self.quality_sampler = value
+
+    @property
+    def sampler_steps(self) -> int:
+        return self.quality_steps
+
+    @sampler_steps.setter
+    def sampler_steps(self, value: int) -> None:
+        self.quality_steps = value
+
+    @property
+    def scheduler(self) -> str:
+        return self.quality_scheduler
+
+    @scheduler.setter
+    def scheduler(self, value: str) -> None:
+        self.quality_scheduler = value
+
+    @property
+    def live_sampler(self) -> str:
+        return self.performance_sampler
+
+    @live_sampler.setter
+    def live_sampler(self, value: str) -> None:
+        self.performance_sampler = value
+
+    @property
+    def live_sampler_steps(self) -> int:
+        return self.performance_steps
+
+    @live_sampler_steps.setter
+    def live_sampler_steps(self, value: int) -> None:
+        self.performance_steps = value
+
+    @property
+    def cfg_scale(self) -> float:
+        return self.quality_cfg
+
+    @cfg_scale.setter
+    def cfg_scale(self, value: float) -> None:
+        self.quality_cfg = value
+
+    @property
+    def live_cfg_scale(self) -> float:
+        return self.performance_cfg
+
+    @live_cfg_scale.setter
+    def live_cfg_scale(self, value: float) -> None:
+        self.performance_cfg = value
+
+    def get_steps(self, is_live: bool) -> tuple[int, int]:
+        max_steps = self.performance_steps if is_live else self.quality_steps
+        return 1, max_steps
 
 def _map_sampler_preset(filepath: str | Path, name: str, steps: int, cfg: float):
     sampler_preset = SamplerPresets.instance().add_missing(name, steps, cfg)
@@ -243,7 +310,7 @@ def _map_sampler_preset(filepath: str | Path, name: str, steps: int, cfg: float)
         return sampler_preset
     else:
         log.warning(f"Style {filepath} has invalid sampler preset {name}")
-        return StyleSettings.sampler.default
+        return "Default - DPM++ 2M"
 
 
 class Styles(QObject):
@@ -280,6 +347,8 @@ class Styles(QObject):
 
     def create(self, filename="style.json", checkpoint: str = "", copy_from: Style | None = None):
         filename = Path(filename).name
+        if Path(filename).suffix == "":
+            filename = f"{filename}.json"
         path = find_unused_path(self.user_folder / filename)
         new_style = Style(path)
         new_style.name = _("New Style")
@@ -305,11 +374,34 @@ class Styles(QObject):
             yield from folder.rglob("*.json")
 
     def reload(self):
-        styles = (Style.load(f) for f in self.find_style_files())
-        self._list = [s for s in styles if s is not None]
+        # Load built-in styles first, then user styles. Keep built-ins read-only.
+        styles = []
+        try:
+            if self.builtin_folder.exists():
+                for f in sorted(self.builtin_folder.rglob("*.json")):
+                    s = Style.load(f)
+                    if s is not None:
+                        styles.append(s)
+        except Exception:
+            pass
+        try:
+            if self.user_folder.exists():
+                for f in sorted(self.user_folder.rglob("*.json")):
+                    s = Style.load(f)
+                    if s is not None:
+                        styles.append(s)
+        except Exception:
+            pass
+
+        self._list = styles
         self._list.sort(key=lambda s: s.name)
         if len(self._list) == 0:
-            self.create("default.json")
+            path = self.user_folder / "default.json"
+            default_style = Style(path)
+            default_style.name = _("Default Style")
+            default_style.save()
+            self._list.append(default_style)
+            self.changed.emit()
         else:
             self.changed.emit()
 
@@ -337,6 +429,49 @@ class Styles(QObject):
     def __iter__(self):
         return iter(self._list)
 
+    def match_style(self, metadata: dict[str, Any] | None) -> Style | None:
+        """Attempt to find a matching Style for the provided metadata.
+
+        Matching strategy:
+        - If metadata contains a `style` field try to match by filename or by style name.
+        - Otherwise, try to match by comparing a small set of identifying fields
+          (style_prompt, negative_prompt, checkpoints, loras) when present.
+        """
+        if not metadata:
+            return None
+        # Direct filename or name match
+        style_key = metadata.get("style")
+        if style_key:
+            # style may be stored as filename or human name
+            s = self.find(style_key)
+            if s:
+                return s
+            for style in self._list:
+                if style.name == style_key:
+                    return style
+
+        # Best-effort attribute match
+        keys = ("style_prompt", "negative_prompt", "checkpoints", "loras")
+        for style in self._list:
+            ok = True
+            for k in keys:
+                if k in metadata:
+                    meta_val = metadata.get(k)
+                    style_val = getattr(style, k, None)
+                    if k == "checkpoints":
+                        # compare first checkpoint if lists
+                        if isinstance(meta_val, list) and isinstance(style_val, list):
+                            if meta_val and style_val and meta_val[0] != style_val[0]:
+                                ok = False
+                                break
+                    else:
+                        if meta_val != style_val:
+                            ok = False
+                            break
+            if ok:
+                return style
+        return None
+
 
 def sort_recent_styles(styles: list[Style], recent_filenames: list[str], count: int):
     if count == 0 or not recent_filenames:
@@ -357,9 +492,11 @@ class SamplerPreset(NamedTuple):
     hidden: bool = False
 
 
-class SamplerPresets:
+class SamplerPresets(QObject):
     default_preset_file = plugin_dir / "presets" / "samplers.json"
     default_user_preset_file = user_data_dir / "presets" / "samplers.json"
+
+    changed = pyqtSignal()
 
     _preset_file: Path
     _user_preset_file: Path
@@ -374,10 +511,12 @@ class SamplerPresets:
         return cls._instance
 
     def __init__(self, preset_file: Path | None = None, user_preset_file: Path | None = None):
+        super().__init__()
         self._preset_file = preset_file or self.default_preset_file
         self._user_preset_file = user_preset_file or self.default_user_preset_file
         self._presets = {}
         self.load(self._preset_file)
+        self._builtin_preset_names = set(self._presets.keys())
         if self._user_preset_file.exists():
             self.load(self._user_preset_file)
 
@@ -427,6 +566,15 @@ class SamplerPresets:
             return self[legacy_map[name]]
         raise KeyError(f"Sampler preset {name} not found")
 
+    def get(self, name: str) -> SamplerPreset | None:
+        if not name:
+            return None
+        if result := self._presets.get(name, None):
+            return result
+        if name in legacy_map:
+            return self._presets.get(legacy_map[name], None)
+        return None
+
     def items(self):
         return self._presets.items()
 
@@ -437,6 +585,48 @@ class SamplerPresets:
             )
 
         return [name for name, preset in self._presets.items() if is_visible(name, preset)]
+
+    @staticmethod
+    def _resolve_user_path() -> Path:
+        try:
+            from krita import Krita
+            resource_path = Krita.instance().readConfig("", "ResourceDirectory", "")
+            if resource_path:
+                return Path(resource_path) / "ai_diffusion" / "samplers.json"
+        except Exception:
+            pass
+        return SamplerPresets.default_user_preset_file
+        
+    def save(self) -> bool:
+        path = self._resolve_user_path()
+        self._user_preset_file = path
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            presets_dict = {}
+            for name, preset in self._presets.items():
+                if name in getattr(self, "_builtin_preset_names", set()):
+                    continue
+                try:
+                    presets_dict[name] = preset._asdict()
+                except Exception as e:
+                    log.error(f"Failed to serialize sampler preset {name}: {e}")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(presets_dict, f, indent=4)
+            self.load(path)
+            self.changed.emit()
+            return True
+        except Exception as e:
+            log.error(f"Failed to save user presets: {e}")
+            return False
+
+    def add(self, name: str, preset: SamplerPreset):
+        self._presets[name] = preset
+        self.save()
+
+    def delete(self, name: str):
+        if name in self._presets and name not in getattr(self, "_builtin_preset_names", set()):
+            del self._presets[name]
+            self.save()
 
 
 legacy_map = {

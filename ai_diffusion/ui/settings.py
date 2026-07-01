@@ -1157,6 +1157,9 @@ class SettingsDialog(QDialog):
         super().__init__()
         type(self)._instance = self
 
+        # Internal flag to avoid prompting twice when closing programmatically
+        self._closing_confirmed = False
+
         self.setWindowTitle(_("Configure Image Diffusion"))
         self.setMinimumSize(QSize(960, 480))
         if screen := QGuiApplication.screenAt(QCursor.pos()):
@@ -1262,4 +1265,47 @@ class SettingsDialog(QDialog):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(util.user_data_dir)))
 
     def _close(self):
-        _ = self.close()
+        if self._confirm_close():
+            return self.close()
+
+    def _confirm_close(self) -> bool:
+        """Return True if it's OK to close now; otherwise False (user cancelled).
+
+        This shows the unsaved-style prompt when appropriate.
+        """
+        try:
+            if self._list.currentRow() == 1 and self.styles.is_dirty():
+                resp = QMessageBox.question(
+                    self,
+                    _("Unsaved Changes"),
+                    _(
+                        "There are unsaved changes for the selected style. Save before closing?"
+                    ),
+                    QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel,
+                )
+                if resp == QMessageBox.Cancel:
+                    return False
+                if resp == QMessageBox.Yes:
+                    # Trigger explicit save flow (which will handle overwrite prompts).
+                    self._closing_confirmed = True
+                    self.styles._save_style()
+                    return True
+                if resp == QMessageBox.No:
+                    # Discard changes by reloading styles from disk and refresh UI,
+                    # then allow close.
+                    self._closing_confirmed = True
+                    Styles.list().reload()
+                    self.styles._update_style_list()
+                    return True
+        except Exception:
+            pass
+        return True
+
+    def closeEvent(self, event):
+        if getattr(self, "_closing_confirmed", False):
+            event.accept()
+            return
+        if self._confirm_close():
+            event.accept()
+        else:
+            event.ignore()

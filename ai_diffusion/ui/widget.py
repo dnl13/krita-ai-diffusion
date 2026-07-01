@@ -371,20 +371,44 @@ class StyleSelectWidget(QWidget):
         recent, remaining = sort_recent_styles(
             filtered, settings.recent_styles, settings.recent_styles_count
         )
-        if self._value not in chain(recent, remaining):
-            recent.insert(0, self._value)
+        # If the current value refers to a filename present in the refreshed
+        # style lists, prefer the freshly loaded Style object to avoid keeping
+        # a stale duplicate after saving/reloading styles on disk.
+        current_filename = getattr(self._value, "filename", None)
+        found = None
+        if current_filename:
+            for s in chain(recent, remaining):
+                if s.filename == current_filename:
+                    found = s
+                    break
+        if found is not None:
+            # replace stale reference with the reloaded instance
+            self._value = found
+        else:
+            # if the current Style instance is not present in the refreshed
+            # lists, preserve it at the front so users still see their selection
+            if self._value is not None and self._value not in chain(recent, remaining):
+                recent.insert(0, self._value)
         self._styles = recent + remaining
         with SignalBlocker(self._combo):
             self._combo.clear()
             for style in recent:
                 icon = theme.checkpoint_icon(resolve_arch(style, client))
-                self._combo.addItem(icon, f"{style.name} ★", style.filename)
+                self._combo.addItem(icon, f"{style.name} ★ ({style.filename})", style.filename)
             if recent and remaining:
                 self._combo.insertSeparator(len(recent))
             for style in remaining:
                 icon = theme.checkpoint_icon(resolve_arch(style, client))
-                self._combo.addItem(icon, style.name, style.filename)
-            self._combo.setCurrentText(self._value.name)
+                self._combo.addItem(icon, f"{style.name} ({style.filename})", style.filename)
+            # Select current style by filename if possible
+            if getattr(self._value, "filename", None) is not None:
+                idx = self._combo.findData(self._value.filename)
+                if idx >= 0:
+                    self._combo.setCurrentIndex(idx)
+                else:
+                    self._combo.setCurrentText(self._value.name)
+            else:
+                self._combo.setCurrentText(self._value.name)
 
     def change_style(self):
         filename = self._combo.currentData()

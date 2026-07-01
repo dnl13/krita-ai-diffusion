@@ -1,36 +1,49 @@
 from __future__ import annotations
 
+import asyncio
+import math
+import time
+import uuid
+from copy import deepcopy
 from pathlib import Path
 from typing import cast
 
 from krita import Krita
-from PyQt5.QtCore import Qt, QUrl, pyqtSignal
-from PyQt5.QtGui import QColor, QDesktopServices, QPalette
+from PyQt5.QtCore import Qt, QTimer, QRect, QUrl, pyqtSignal
+from PyQt5.QtGui import QColor, QDesktopServices, QFont, QPainter, QPalette, QPen, QFontMetrics
 from PyQt5.QtWidgets import (
     QCheckBox,
     QComboBox,
     QCompleter,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QToolButton,
     QVBoxLayout,
     QWidget,
+    QInputDialog,
 )
 
+from .. import eventloop
 from ..backend.client import filter_supported_styles, resolve_arch
 from ..backend.resources import Arch, ResourceId, ResourceKind, search_paths
 from ..backend.server import Server
 from ..files import File, FileFilter, FileFormat, FileSource
+from ..image import Bounds, Extent, Image
 from ..localization import translate as _
 from ..model.root import root
 from ..settings import ServerMode, Setting, settings
-from ..style import SamplerPresets, Style, Styles, StyleSettings
+from ..style import SamplerPreset, SamplerPresets, Style, Styles, StyleSettings
+from ..util import client_logger as log, sanitize_prompt
 from . import theme
 from .settings_widgets import (
     ComboBoxSetting,
@@ -47,8 +60,75 @@ from .settings_widgets import (
 from .switch import SwitchWidget
 from .theme import SignalBlocker, add_header, icon
 from .widget import create_framed_label
+from ..model.connection import ConnectionState
 
+class BatchTestSelectionDialog(QDialog):
+    def __init__(self, parent: QWidget, samplers: list[str], schedulers: list[str]):
+        super().__init__(parent)
+        self.setWindowTitle(_("Batch Configuration"))
+        self.resize(400, 500)
+        
+        main_layout = QVBoxLayout(self)
+        columns_layout = QHBoxLayout()
+        
+        # Linke Spalte: Sampler
+        sampler_widget = QWidget()
+        sampler_vbox = QVBoxLayout(sampler_widget)
+        self.sampler_boxes = []
+        for sampler in samplers:
+            box = QCheckBox(sampler, self)
+            sampler_vbox.addWidget(box)
+            self.sampler_boxes.append(box)
+        sampler_vbox.addStretch()
+        
+        scroll_sampler = QScrollArea(self)
+        scroll_sampler.setWidgetResizable(True)
+        scroll_sampler.setWidget(sampler_widget)
+        
+        # Rechte Spalte: Scheduler
+        scheduler_widget = QWidget()
+        scheduler_vbox = QVBoxLayout(scheduler_widget)
+        self.scheduler_boxes = []
+        for scheduler in schedulers:
+            box = QCheckBox(scheduler, self)
+            scheduler_vbox.addWidget(box)
+            self.scheduler_boxes.append(box)
+        scheduler_vbox.addStretch()
+        
+        scroll_scheduler = QScrollArea(self)
+        scroll_scheduler.setWidgetResizable(True)
+        scroll_scheduler.setWidget(scheduler_widget)
+        
+        # Spalten in Layout einfügen
+        left_col = QVBoxLayout()
+        left_col.addWidget(QLabel("<b>Sampler:</b>", self))
+        left_col.addWidget(scroll_sampler)
+        
+        right_col = QVBoxLayout()
+        right_col.addWidget(QLabel("<b>Scheduler:</b>", self))
+        right_col.addWidget(scroll_scheduler)
+        
+        columns_layout.addLayout(left_col)
+        columns_layout.addLayout(right_col)
+        main_layout.addLayout(columns_layout)
+        
+        # Buttons unten
+        button_layout = QHBoxLayout()
+        self.cancel_button = QPushButton(_("Cancel"), self)
+        self.start_button = QPushButton(_("Start Batch"), self)
+        button_layout.addWidget(self.cancel_button)
+        button_layout.addWidget(self.start_button)
+        main_layout.addLayout(button_layout)
+        
+        self.cancel_button.clicked.connect(self.reject)
+        self.start_button.clicked.connect(self.accept)
 
+    def get_selected(self) -> tuple[list[str], list[str]]:
+        # Entferne '&' aus den Strings, falls vorhanden (Qt-Mnemonic Artefakt)
+        selected_samplers = [box.text().replace('&', '') for box in self.sampler_boxes if box.isChecked()]
+        selected_schedulers = [box.text().replace('&', '') for box in self.scheduler_boxes if box.isChecked()]
+        return selected_samplers, selected_schedulers
+        
 class LoraItem(QWidget):
     changed = pyqtSignal()
     removed = pyqtSignal(QWidget)
@@ -483,98 +563,462 @@ def _show_file_too_large_warning(max_size: int, parent=None):
 
 
 class SamplerWidget(QWidget):
-    prefix: str
-
     value_changed = pyqtSignal()
 
     def __init__(self, prefix: str, title: str, parent):
         super().__init__(parent)
         self.prefix = prefix
+        self._style = None
+        self._dirty = False
+        self._initializing = True
 
         expander = ExpanderButton(title, self)
 
-        self._preset = QComboBox(self)
-        self._preset.addItems(SamplerPresets.instance().names())
-        self._preset.setMinimumWidth(230)
-        self._preset.currentIndexChanged.connect(self._select_preset)
-
-        header_layout = QHBoxLayout()
-        header_layout.addWidget(expander)
-        header_layout.addStretch()
-        header_layout.addWidget(self._preset)
-
-        anchor = _("Edit custom presets")
-        self._user_presets_link = QLabel(f"<a href='samplers.json'>{anchor}</a>", self)
-        self._user_presets_link.linkActivated.connect(self._open_user_presets)
-
-        self._sampler_info = QLabel("", self)
+        self._sampler_select = QComboBox(self)
+        self._sampler_select.setEditable(True)
+        self._scheduler_select = QComboBox(self)
+        self._scheduler_select.setEditable(True)
+        self._sampler_select.currentIndexChanged.connect(self.notify_changed)
+        self._scheduler_select.currentIndexChanged.connect(self.notify_changed)
 
         info_layout = QHBoxLayout()
-        info_layout.addWidget(self._sampler_info)
+        info_layout.addWidget(QLabel(_("Sampler:")))
+        info_layout.addWidget(self._sampler_select)
+        info_layout.addWidget(QLabel(_("Scheduler:")))
+        info_layout.addWidget(self._scheduler_select)
+
+        self._test_combinations_button = QPushButton(_("Test Combinations"), self)
+        self._test_combinations_button.setToolTip(
+            _(
+                "Generates a test batch cycling through all available sampler and scheduler combinations."
+            )
+        )
+        self._test_combinations_button.clicked.connect(self._on_test_combinations_clicked)
+        info_layout.addWidget(self._test_combinations_button)
         info_layout.addStretch()
-        info_layout.addWidget(self._user_presets_link)
 
-        self._steps = SliderSetting(StyleSettings.sampler_steps, self, 1, 100)
+        from .settings_widgets import SliderSetting
+        from ..style import StyleSettings
+
+        self._steps = SliderSetting(getattr(StyleSettings, f"{prefix}steps"), self, 1, 100)
         self._steps.value_changed.connect(self.notify_changed)
-
-        self._cfg = SliderSetting(StyleSettings.cfg_scale, self, 1.0, 20.0)
+        self._cfg = SliderSetting(getattr(StyleSettings, f"{prefix}cfg"), self, 0.05, 20.0, multiplier=100, steps=0.05, format="{:.2f}",slider_min_width=300,slider_max_width=400)  
         self._cfg.value_changed.connect(self.notify_changed)
 
+        self._loras = LoraList(getattr(StyleSettings, f"{prefix}loras"), self)
+        self._loras.value_changed.connect(self.notify_changed)
+
+        inner_layout = QVBoxLayout()
+        inner_layout.setContentsMargins(20, 5, 0, 5)
+        inner_layout.addWidget(self._steps)
+        inner_layout.addWidget(self._cfg)
+        inner_layout.addWidget(self._loras)
+
         extended_layout = QVBoxLayout()
-        extended_layout.setContentsMargins(16, 2, 0, 2)
+        extended_layout.setContentsMargins(0, 0, 0, 0)
         extended_layout.addLayout(info_layout)
-        extended_layout.addWidget(self._steps)
-        extended_layout.addWidget(self._cfg)
+        extended_layout.addLayout(inner_layout)
 
         self._extended = QWidget(self)
         self._extended.setLayout(extended_layout)
-        self._extended.setVisible(False)
         expander.toggled.connect(self._extended.setVisible)
+        self._extended.setVisible(expander.isChecked())
 
         layout = QVBoxLayout()
-        layout.setContentsMargins(0, 4, 0, 0)
-        layout.addLayout(header_layout)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(expander)
         layout.addWidget(self._extended)
         self.setLayout(layout)
+        
+        self._update_models()
+        QTimer.singleShot(250, self._end_initializing)
 
-    @property
-    def preset(self):
-        name = self._preset.currentText()
-        return SamplerPresets.instance()[name]
-
-    def _select_preset(self, index: int):
-        preset = self.preset
-        self._steps.value = preset.steps
-        self._cfg.value = preset.cfg
-        self._update_info()
-        self.notify_changed()
-
-    def _update_info(self):
-        preset = self.preset
-        text = "<b>" + _("Sampler") + f":</b> {preset.sampler} / {preset.scheduler}"
-        if preset.lora:
-            text += f" +LoRA '{preset.lora}'"
-        self._sampler_info.setText(text)
-
-    def _open_user_presets(self):
-        path = SamplerPresets.instance().write_stub()
-        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path))):
-            # No associated application, open the folder instead
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent)))
-
-    def notify_changed(self):
-        self.value_changed.emit()
+    def _end_initializing(self):
+        self._initializing = False
 
     def read(self, style: Style):
-        self._preset.setCurrentText(getattr(style, f"{self.prefix}sampler"))
-        self._steps.value = getattr(style, f"{self.prefix}sampler_steps")
-        self._cfg.value = getattr(style, f"{self.prefix}cfg_scale")
-        self._update_info()
+        self._style = style
+        sampler = getattr(style, f"{self.prefix}sampler", "")
+        scheduler = getattr(style, f"{self.prefix}scheduler", "")
+        steps = getattr(style, f"{self.prefix}steps", 20)
+        cfg = getattr(style, f"{self.prefix}cfg", 7.0)
+        loras = getattr(style, f"{self.prefix}loras", [])
+        
+        with SignalBlocker(self._sampler_select, self._scheduler_select, self._steps, self._cfg):
+            self._sampler_select.setCurrentText(sampler)
+            self._scheduler_select.setCurrentText(scheduler)
+            self._steps.value = steps
+            self._cfg.value = cfg
+            self._loras.value = loras
 
     def write(self, style: Style):
-        setattr(style, f"{self.prefix}sampler", self._preset.currentText())
-        setattr(style, f"{self.prefix}sampler_steps", self._steps.value)
-        setattr(style, f"{self.prefix}cfg_scale", self._cfg.value)
+        setattr(style, f"{self.prefix}sampler", self._sampler_select.currentText())
+        setattr(style, f"{self.prefix}scheduler", self._scheduler_select.currentText())
+        setattr(style, f"{self.prefix}steps", int(self._steps.value))
+        setattr(style, f"{self.prefix}cfg", self._cfg.value)
+        setattr(style, f"{self.prefix}loras", self._loras.value)
+
+    def _update_models(self):
+        from ..model.root import root
+        if client := root.connection.client_if_connected:
+            info = client.models.node_inputs
+            try:
+                samplers = info.options("KSampler", "sampler_name")
+                schedulers = info.options("KSampler", "scheduler")
+            except Exception:
+                samplers = []
+                schedulers = []
+
+            curr_samp = self._sampler_select.currentText()
+            curr_sched = self._scheduler_select.currentText()
+
+            with SignalBlocker(self._sampler_select, self._scheduler_select):
+                self._sampler_select.clear()
+                if samplers:
+                    self._sampler_select.addItems(sorted(samplers))
+                self._scheduler_select.clear()
+                if schedulers:
+                    self._scheduler_select.addItems(sorted(schedulers))
+                if curr_samp:
+                    self._sampler_select.setCurrentText(curr_samp)
+                if curr_sched:
+                    self._scheduler_select.setCurrentText(curr_sched)
+
+    def notify_changed(self):
+        if hasattr(self, "_style") and self._style and not self._initializing:
+            self.write(self._style)
+            if hasattr(self._style, "changed"):
+                self._style.changed.emit(f"{self.prefix}sampler", self._sampler_select.currentText())
+        if not self._initializing:
+            self.value_changed.emit()
+
+    def setEnabled(self, enabled: bool):
+        self._sampler_select.setEnabled(enabled)
+        self._scheduler_select.setEnabled(enabled)
+        self._steps.setEnabled(enabled)
+        self._cfg.setEnabled(enabled)
+        self._loras.setEnabled(enabled)
+        self._test_combinations_button.setEnabled(enabled)
+
+    def _on_test_combinations_clicked(self):
+        if self._style is None:
+            return
+        if root.connection.state is not ConnectionState.connected or root.connection.client_if_connected is None:
+            QMessageBox.warning(self, _("No server connection"), _("Connect to a ComfyUI server before testing sampler combinations."))
+            return
+
+        self._test_combinations_button.setEnabled(False)
+        task = eventloop.run(self._generate_test_combinations())
+
+        def _on_done(_):
+            self._test_combinations_button.setEnabled(True)
+
+        task.add_done_callback(_on_done)
+
+
+    async def _wait_for_batch_results(self, model, batch_tag: str):
+        from ..model.jobs import JobState
+
+        batch_jobs = [job for job in model.jobs if job.params.metadata.get("batch_tag") == batch_tag]
+        if not batch_jobs:
+            return []
+
+        await eventloop.wait_until(lambda: all(job.state is JobState.finished for job in batch_jobs), iterations=10000)
+        return batch_jobs
+
+    def _create_batch_summary_layer(self, model, jobs: list):
+        if not jobs:
+            return None
+
+        images = []
+        labels = []
+        max_width = 0
+        max_height = 0
+        label_height = 40
+        spacing = 8
+        padding = 6
+
+        for job in jobs:
+            if not job.results:
+                continue
+            image = job.results[0]
+            if image is None:
+                continue
+            images.append(image)
+            sampler = job.params.metadata.get("sampler", "")
+            scheduler = job.params.metadata.get("scheduler", "")
+            labels.append(f"Sampler: {sampler} | Scheduler: {scheduler}")
+            max_width = max(max_width, image.width)
+            max_height = max(max_height, image.height)
+
+        if not images:
+            return None
+
+        count = len(images)
+        doc = getattr(model, "document", None)
+        doc_extent = doc.extent if doc is not None else Extent(max_width, max_height)
+        target_width = max(1, doc_extent.width)
+
+        if max_width == 0:
+            return None
+
+        # Choose number of columns that maximizes cell size within document bounds.
+        doc_w = doc_extent.width
+        doc_h = doc_extent.height
+        best = None
+        best_score = -1
+        for cols in range(1, count + 1):
+            rows = math.ceil(count / cols)
+            avail_w = max(1, doc_w - padding * 2 - spacing * (cols - 1))
+            if doc_h > 0:
+                avail_h = max(1, doc_h - padding * 2 - spacing * (rows - 1) - rows * label_height)
+            else:
+                avail_h = None
+            cell_w = avail_w // cols
+            cell_h = (avail_h // rows) if avail_h is not None else cell_w
+            cell_side = min(cell_w, cell_h)
+            score = cell_side
+            if score > best_score:
+                best_score = score
+                best = (cols, rows, cell_w, cell_h)
+
+        if best is None:
+            columns = int(math.ceil(math.sqrt(count)))
+            rows = math.ceil(count / columns)
+            cell_width = max(1, (doc_w - padding * 2 - spacing * (columns - 1)) // columns)
+            cell_height = cell_width
+        else:
+            columns, rows, cell_width, cell_height = best
+
+        # Ensure minimums
+        cell_width = max(1, cell_width)
+        cell_height = max(1, cell_height)
+
+        scaled_images = []
+        for image in images:
+            target = Extent(cell_width, cell_height)
+            scaled = Image.scale_to_fit(image, target)
+            scaled_images.append(scaled)
+
+        total_height = padding * 2 + rows * (label_height + cell_height) + (rows - 1) * spacing
+
+        summary_image = Image.create(Extent(target_width, total_height), fill=Qt.GlobalColor.transparent)
+        y = padding
+
+        base_font = QFont()
+        base_font.setBold(True)
+        base_point = 12
+        min_point = 8
+        pen = QPen(QColor(255, 255, 255))
+
+        for index, (image, label) in enumerate(zip(scaled_images, labels)):
+            row = index // columns
+            col = index % columns
+            x = padding + col * (cell_width + spacing)
+            y_row = padding + row * (label_height + cell_height + spacing)
+            label_rect = QRect(x, y_row, cell_width, label_height)
+
+            painter = QPainter(summary_image._qimage)
+            painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+            painter.fillRect(label_rect, QColor(0, 0, 0, 150))
+            painter.setPen(pen)
+
+            # adjust font pixel size so the label fits both horizontally and vertically
+            available_text_width = max(4, cell_width - 12)
+            available_text_height = max(4, label_height - 4)
+            font_local = QFont(base_font)
+            # start with a pixel size based on available height
+            base_pixel = max(10, int(available_text_height * 0.75))
+            min_pixel = 6
+            pixel_size = base_pixel
+            font_local.setPixelSize(pixel_size)
+            metrics = QFontMetrics(font_local)
+            # reduce until fits width and height or reach minimum pixel size
+            while (metrics.horizontalAdvance(label) > available_text_width or metrics.height() > available_text_height) and pixel_size > min_pixel:
+                pixel_size -= 1
+                font_local.setPixelSize(pixel_size)
+                metrics = QFontMetrics(font_local)
+
+            painter.setFont(font_local)
+            painter.drawText(label_rect.adjusted(6, 0, -6, 0), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, label)
+            painter.end()
+
+            # Center image within the cell area under the label
+            image_x = x + max(0, (cell_width - image.width) // 2)
+            image_y = y_row + label_height + max(0, (cell_height - image.height) // 2)
+            summary_image.draw_image(image, (image_x, image_y))
+
+        if doc_extent.width > 0 and doc_extent.height > 0:
+            max_extent = Bounds(0, 0, doc_extent.width, doc_extent.height)
+            if total_height > max_extent.height or target_width > max_extent.width:
+                summary_image = Image.crop(summary_image, Bounds(0, 0, max_extent.width, max_extent.height))
+                target_width = max_extent.width
+                total_height = max_extent.height
+
+        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        name = _("Test Combinations") + f" ({timestamp})"
+        return model.layers.create(name, summary_image, Bounds(0, 0, target_width, total_height), make_active=False)
+
+    async def _generate_test_combinations(self):
+        from ..model.model import DocumentModel
+        from ..model.jobs import JobKind
+
+        model = root.model_for_active_document()
+        log.info("_generate_test_combinations: entered")
+        if model is None or self._style is None:
+            log.info("_generate_test_combinations: no model or style")
+            return
+
+        client = root.connection.client_if_connected
+        if client is None:
+            return
+
+        try:
+            full_samplers = client.models.node_inputs.options("KSampler", "sampler_name")
+            full_schedulers = client.models.node_inputs.options("KSampler", "scheduler")
+        except Exception:
+            full_samplers = []
+            full_schedulers = []
+
+        if not full_samplers:
+            full_samplers = [self._sampler_select.currentText()] if self._sampler_select.currentText() else []
+        if not full_schedulers:
+            full_schedulers = [self._scheduler_select.currentText()] if self._scheduler_select.currentText() else []
+
+        if not full_samplers or not full_schedulers:
+            QMessageBox.warning(
+                self,
+                _("No sampler combinations"),
+                _("Could not find any sampler or scheduler options on the connected server."),
+            )
+            return
+
+        dialog = BatchTestSelectionDialog(self, sorted(full_samplers), sorted(full_schedulers))
+        log.info("_generate_test_combinations: showing selection dialog")
+        if dialog.exec() != QDialog.Accepted:
+            log.info("_generate_test_combinations: dialog cancelled")
+            return
+        log.info("_generate_test_combinations: dialog accepted")
+
+        samplers, schedulers = dialog.get_selected()
+
+        if not samplers or not schedulers:
+            QMessageBox.warning(
+                self,
+                _("Selection Empty"),
+                _("Please select at least one sampler and one scheduler."),
+            )
+            return
+
+        count = len(samplers) * len(schedulers)
+        confirm = QMessageBox.question(
+            self,
+            _("Confirm test run"),
+            _(
+                "You are about to queue {count} generations for testing. Do you want to proceed?"
+            ).format(count=count),
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if confirm != QMessageBox.Yes:
+            return
+
+        batch_tag = str(uuid.uuid4())
+        original_sampler = getattr(self._style, f"{self.prefix}sampler")
+        original_scheduler = getattr(self._style, f"{self.prefix}scheduler")
+
+        try:
+            for sampler in samplers:
+                for scheduler in schedulers:
+                    # Gesamte Modifikation in einen sicheren Try-Block kapseln
+                    try:
+                        setattr(self._style, f"{self.prefix}sampler", sampler)
+                        setattr(self._style, f"{self.prefix}scheduler", scheduler)
+                        with SignalBlocker(self._sampler_select, self._scheduler_select):
+                            self._sampler_select.setCurrentText(sampler)
+                            self._scheduler_select.setCurrentText(scheduler)
+
+                        input, job_params, original_cond = model._prepare_workflow()
+                        if input.sampling is not None:
+                            input.sampling.sampler = sampler
+                            input.sampling.scheduler = scheduler
+                        job_params.metadata["sampler"] = sampler
+                        job_params.metadata["scheduler"] = scheduler
+                        job_params.metadata["batch_tag"] = batch_tag
+                        job_params.name = f"{job_params.name} - (Sampler: {sampler} | Scheduler: {scheduler})"
+                        log.info(f"_generate_test_combinations: enqueueing {sampler}/{scheduler}")
+                        # Die Validierung und das Enreihen darf bei Fehlschlag nicht die Schleife killen
+                        await model.enqueue_jobs(input, JobKind.diffusion, job_params, original_cond, count=1)
+                        # Nur pausieren, wenn das Enreihen erfolgreich war
+                        await asyncio.sleep(0.1)
+                    except Exception as e:
+                        log.warning(f"Skipping incompatible combination {sampler}/{scheduler}: {e}")
+                        continue
+
+            finished_jobs = await self._wait_for_batch_results(model, batch_tag)
+            if finished_jobs:
+                self._create_batch_summary_layer(model, finished_jobs)
+        finally:
+            setattr(self._style, f"{self.prefix}sampler", original_sampler)
+            setattr(self._style, f"{self.prefix}scheduler", original_scheduler)
+            with SignalBlocker(self._sampler_select, self._scheduler_select):
+                self._sampler_select.setCurrentText(original_sampler)
+                self._scheduler_select.setCurrentText(original_scheduler)
+
+
+    def start_batch_test(self):
+        if not self.server or not self.server.connected:
+            QMessageBox.warning(
+                self,
+                _("No Connection"),
+                _("Please connect to a ComfyUI server first."),
+            )
+            return
+
+        model = root.current
+        if model is None:
+            return
+
+        if not model.document:
+            QMessageBox.warning(
+                self,
+                _("No Document"),
+                _("Please open a document with a layer first."),
+            )
+            return
+
+        # Nur Text-Ebene oder Ebenen mit Bilddaten zulassen
+        for layer in model.document.layers:
+            if layer.type == LayerType.text:
+                continue
+            try:
+                if not layer.has_image_data():
+                    QMessageBox.warning(
+                        self,
+                        _("Invalid Layer"),
+                        _("Only text layers or layers with image data are allowed for batch testing."),
+                    )
+                    return
+            except Exception:
+                QMessageBox.warning(
+                    self,
+                    _("Error") + _("Error checking layers"),
+                    _("Error checking layers: {}").format(e),
+                )
+                return
+
+        task = eventloop.run(self._generate_test_combinations())
+
+        def _on_done(future: asyncio.Future):
+            try:
+                future.result()
+            except Exception as e:
+                QMessageBox.critical(
+                    self,
+                    _("Error") + _("Error generating test combinations"),
+                    _("Error generating test combinations: {}").format(e),
+                )
+
+        task.add_done_callback(_on_done)
 
 
 class StylePresets(SettingsTab):
@@ -585,14 +1029,12 @@ class StylePresets(SettingsTab):
     def __init__(self, server: Server):
         super().__init__(_("Style Presets"))
         self.server = server
+        self._dirty = False
 
         self._style_list = QComboBox(self)
         self._style_list.currentIndexChanged.connect(self._change_style)
 
-        self._create_style_button = QToolButton(self)
-        self._create_style_button.setIcon(Krita.instance().icon("list-add"))
-        self._create_style_button.setToolTip(_("Create a new style"))
-        self._create_style_button.clicked.connect(self._create_style)
+
 
         self._duplicate_style_button = QToolButton(self)
         self._duplicate_style_button.setIcon(Krita.instance().icon("duplicate"))
@@ -628,7 +1070,6 @@ class StylePresets(SettingsTab):
         style_control_layout = QHBoxLayout()
         style_control_layout.setContentsMargins(0, 0, 0, 0)
         style_control_layout.addWidget(self._style_list)
-        style_control_layout.addWidget(self._create_style_button)
         style_control_layout.addWidget(self._duplicate_style_button)
         style_control_layout.addWidget(self._delete_style_button)
         style_control_layout.addWidget(self._refresh_button)
@@ -657,8 +1098,32 @@ class StylePresets(SettingsTab):
             widget.value_changed.connect(self.write)
             return widget
 
-        add("name", TextSetting(StyleSettings.name, self))
-        self._style_widgets["name"].value_changed.connect(self._update_name)
+        # Create name field with explicit Save button to avoid implicit file creation
+        name_widget = TextSetting(StyleSettings.name, self)
+        self._style_widgets["name"] = name_widget
+        name_widget.value_changed.connect(self._update_name)
+        name_widget.value_changed.connect(self.write)
+
+        name_container = QWidget(self)
+        name_layout = QHBoxLayout()
+        name_layout.setContentsMargins(0, 0, 0, 0)
+
+        name_layout.addWidget(name_widget, 1)
+        self._save_style_button = QPushButton("\U0001F4BE", self)
+        self._save_style_button.setToolTip(_("Save style to user folder"))
+        self._save_style_button.setFixedWidth(26)
+        self._save_style_button.clicked.connect(self._save_style)
+        name_layout.addWidget(self._save_style_button)
+        name_container.setLayout(name_layout)
+        self._layout.addWidget(name_container)
+
+
+
+        # insert a horizontal line here to separate the style selection from the rest of the settings
+        line = QFrame(self)
+        line.setFrameShape(QFrame.HLine)
+        line.setFrameShadow(QFrame.Sunken)
+        self._layout.addWidget(line)
 
         checkpoints = FileFilter(root.files.checkpoints)
         checkpoints.available_only = True
@@ -666,6 +1131,7 @@ class StylePresets(SettingsTab):
             StyleSettings.checkpoints, model=checkpoints, parent=self
         )
         self._checkpoint_select.value_changed.connect(self.write)
+        self._style_widgets["checkpoints"] = self._checkpoint_select
         self._checkpoint_select.add_button(
             Krita.instance().icon("reload-preset"),
             _("Look for new checkpoint files"),
@@ -730,11 +1196,11 @@ class StylePresets(SettingsTab):
         sdesc = _("Configure sampler type, steps and CFG to tweak the quality of generated images.")
         add_header(self._layout, Setting(_("Sampler Settings"), "", sdesc))
 
-        self._default_sampler = SamplerWidget("", _("Quality Preset (generate and upscale)"), self)
+        self._default_sampler = SamplerWidget("quality_", _("Quality Settings (generate and upscale)"), self)
         self._default_sampler.value_changed.connect(self.write)
         self._layout.addWidget(self._default_sampler)
 
-        self._live_sampler = SamplerWidget("live_", _("Performance Preset (live mode)"), self)
+        self._live_sampler = SamplerWidget("performance_", _("Performance Settings (live mode)"), self)
         self._live_sampler.value_changed.connect(self.write)
         self._layout.addWidget(self._live_sampler)
 
@@ -767,6 +1233,8 @@ class StylePresets(SettingsTab):
     def update_model_lists(self):
         with self._write_guard:
             self._read()
+            self._default_sampler._update_models()
+            self._live_sampler._update_models()
 
     def _create_style(self):
         cp = self._checkpoint_select.value
@@ -789,15 +1257,14 @@ class StylePresets(SettingsTab):
             self._style_list.addItem(f"{style.name} ({style.filename})", style.filename)
 
     def _update_style_list(self):
-        previous = None
+        previous_style = self.current_style
         with SignalBlocker(self._style_list):
-            if self._style_list.count() > 0:
-                previous = self._style_list.currentData()
-                self._style_list.clear()
+            self._style_list.clear()
             self._populate_style_list()
-            if previous is not None:
-                i = self._style_list.findData(previous)
-                self._style_list.setCurrentIndex(max(0, i))
+            if previous_style is not None:
+                index = self._style_list.findData(previous_style.filename)
+                if index >= 0:
+                    self._style_list.setCurrentIndex(index)
         self._change_style()
 
     def _update_name(self):
@@ -805,6 +1272,68 @@ class StylePresets(SettingsTab):
         style = self.current_style
         self._style_list.setItemText(index, f"{style.name} ({style.filename})")
         Styles.list().name_changed.emit()
+
+    def _save_style(self):
+        """Explicitly save the current style to the user styles folder.
+        This avoids creating files automatically when merely selecting or
+        previewing a style embedded in a document.
+        """
+        style = self.current_style
+        name = self._style_widgets["name"].value
+        if not name or not isinstance(name, str):
+            QMessageBox.warning(self, _("Error"), _("Please enter a valid name before saving."))
+            return
+
+        # Strict filename sanitizing: lowercase, replace any non-ascii-alnum
+        # characters (including umlauts, spaces and punctuation) with underscore.
+        import string
+
+        def _sanitize_filename(n: str) -> str:
+            n_lower = n.lower()
+            allowed = set(string.ascii_lowercase + string.digits)
+            out_chars = []
+            for c in n_lower:
+                if c in allowed:
+                    out_chars.append(c)
+                else:
+                    out_chars.append("_")
+            return "".join(out_chars)
+
+        sanitized = _sanitize_filename(name)
+        filename = f"{sanitized}.json"
+        path = Styles.list().user_folder / filename
+
+        # If file exists, ask to overwrite. Only write on explicit confirmation.
+        if path.exists():
+            reply = QMessageBox.question(
+                self,
+                _("Overwrite"),
+                _("A style with that filename already exists. Overwrite?"),
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if reply != QMessageBox.Yes:
+                return
+
+        # Update style filepath and name then persist
+        style.filepath = path
+        style.name = name
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            style.save()
+            try:
+                Styles.list().changed.disconnect(self._update_style_list)
+            except (TypeError, RuntimeError):
+                pass
+            Styles.list().reload()
+            self._update_style_list()
+            self.current_style = Styles.list().find(style.filename) or style
+            Styles.list().changed.connect(self._update_style_list)
+            QMessageBox.information(self, _("Saved"), _("Style saved to user folder."))
+        except Exception as e:
+            QMessageBox.warning(self, _("Error"), _(f"Failed to save style: {e}"))
+            return
+        else:
+            self._dirty = False
 
     def _change_style(self):
         self._read_style(self.current_style)
@@ -921,6 +1450,11 @@ class StylePresets(SettingsTab):
                 widget.setEnabled(not is_builtin)
             self._default_sampler.setEnabled(not is_builtin)
             self._live_sampler.setEnabled(not is_builtin)
+            # Explicit save button is disabled for built-in styles
+            try:
+                self._save_style_button.setEnabled(not is_builtin)
+            except Exception:
+                pass
 
     def _enable_checkpoint_advanced(self):
         arch = resolve_arch(self.current_style, root.connection.client_if_connected)
@@ -953,6 +1487,13 @@ class StylePresets(SettingsTab):
         self._read_checkpoint(style)
         self._enable_checkpoint_advanced()
         self._resolution_spin.enabled = style.preferred_resolution > 0
+        self._dirty = False
+
+    def is_dirty(self) -> bool:
+        """Return True if the current UI state differs from the persisted
+        state of the currently selected style (unsaved changes present).
+        """
+        return self._dirty
 
     def _read(self):
         self._show_builtin_checkbox.setChecked(settings.show_builtin_styles)
@@ -973,4 +1514,7 @@ class StylePresets(SettingsTab):
         self._default_sampler.write(style)
         self._live_sampler.write(style)
         self._enable_checkpoint_advanced()
-        style.save()
+        self._dirty = True
+        # Do NOT persist to disk here. Persist only when user explicitly
+        # clicks the Save (💾) button. This prevents accidental filesystem
+        # writes when adjusting settings in the dialog.

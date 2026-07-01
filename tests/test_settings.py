@@ -3,6 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from ai_diffusion.settings import PerformancePreset, ServerMode, Setting, Settings
+from ai_diffusion.ui.settings_widgets import SliderSetting
 from ai_diffusion.style import (
     SamplerPreset,
     SamplerPresets,
@@ -146,9 +147,27 @@ def test_preferred_style():
 
 
 def test_default_style(tmp_path_factory):
-    styles = Styles(tmp_path_factory.mktemp("builtin"), tmp_path_factory.mktemp("user"))
+    builtin_dir = tmp_path_factory.mktemp("builtin")
+    user_dir = tmp_path_factory.mktemp("user")
+    styles = Styles(builtin_dir, user_dir)
     style = styles.default
     assert style_is_default(style)
+    assert style.filepath == user_dir / "default.json"
+    assert style.filepath.exists()
+    assert style.filepath.suffix == ".json"
+
+
+def test_slider_setting_emits_on_release():
+    setting = Setting("Test", 0.0)
+    widget = SliderSetting(setting, minimum=0, maximum=10, steps=1)
+    emitted = []
+    widget.value_changed.connect(lambda: emitted.append(widget.value))
+
+    widget._slider.setValue(4)
+    assert emitted == []
+
+    widget._slider.sliderReleased.emit()
+    assert emitted == [4]
 
 
 def test_duplicate_style(tmp_path_factory):

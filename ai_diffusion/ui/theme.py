@@ -123,11 +123,15 @@ def screen_scale(widget: QWidget, size: QSize):
 
 
 class SignalBlocker:
-    def __init__(self, obj: QObject):
-        self._obj = obj
+    def __init__(self, *objs: QObject):
+        self._objs = objs
 
     def __enter__(self):
-        self._obj.blockSignals(True)
+        for obj in self._objs:
+            if obj:
+                obj.blockSignals(True)
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        self._obj.blockSignals(False)
+        for obj in self._objs:
+            if obj:
+                obj.blockSignals(False)
